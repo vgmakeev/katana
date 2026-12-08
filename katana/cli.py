@@ -10,13 +10,18 @@ from katana import (
     KATANA_PLAN_SUFFIX,
     LEGACY_SOURCE_SPLIT_PLAN_SUFFIX,
     analyze_source_file,
+    apply_file_merge,
     apply_source_split,
+    assess_consolidation,
     assess_source_split,
+    check_file_merge,
     check_split_result,
     fix_lint_after_split,
     import_impact_report,
     large_source_files,
+    merge_plan_json_schema,
     outline_source_file,
+    parse_merge_plan,
     parse_move_plan,
     plan_source_split,
     project_source_split_plan,
@@ -104,7 +109,41 @@ def handle_katana_command(
     command = str(getattr(args, command_attr))
 
     if command == "schema":
-        payload = split_plan_json_schema()
+        payload = (
+            merge_plan_json_schema()
+            if getattr(args, "kind", "split") == "merge"
+            else split_plan_json_schema()
+        )
+    elif command == "small":
+        exclude = tuple(args.exclude_dir) if args.exclude_dir else None
+        kwargs: dict[str, object] = {
+            "max_lines": args.max_lines,
+            "small_lines": args.small_lines,
+            "headroom_lines": args.headroom,
+            "write_plan": args.write_plan,
+            "command_prefix": command_prefix,
+        }
+        if exclude is not None:
+            kwargs["exclude_dirs"] = exclude
+        payload = assess_consolidation([Path(r) for r in args.roots], **kwargs)  # type: ignore[arg-type]
+    elif command == "merge":
+        root = Path(args.root)
+        specs = parse_merge_plan(
+            sources=list(args.sources),
+            into=args.into,
+            plan_file=Path(args.plan_file) if args.plan_file else None,
+            root=root,
+            keep_sources=args.keep_sources,
+        )
+        if args.check:
+            payload = check_file_merge(specs, root=root, max_lines=args.max_lines)
+            if not isinstance(payload.get("check"), dict) or not payload["check"].get("ok"):
+                print(json.dumps(payload, indent=2, sort_keys=True) if args.json else "")
+                raise SystemExit(1)
+        else:
+            payload = apply_file_merge(
+                specs, root=root, max_lines=args.max_lines, lint_fix=not args.no_lint_fix
+            )
     elif command == "adapters":
         source = Path(args.source) if args.source else None
         if args.schema:
