@@ -63,7 +63,7 @@ def _add_katana_commands(
         description="Assess one file and suggest a safe split plan.",
     )
     assess.add_argument("source")
-    assess.add_argument("--max-lines", type=int, default=500)
+    assess.add_argument("--max-lines", type=int, default=900)
     assess.add_argument("--headroom", type=int, help="Planning margin below --max-lines.")
     assess.add_argument("--target-prefix")
     assess.add_argument(
@@ -79,7 +79,7 @@ def _add_katana_commands(
         description="Find files over the configured line budget.",
     )
     large.add_argument("roots", nargs="+")
-    large.add_argument("--max-lines", type=int, default=500)
+    large.add_argument("--max-lines", type=int, default=900)
     large.add_argument(
         "--exclude-dir",
         action="append",
@@ -123,7 +123,7 @@ def _add_katana_commands(
         description="Assess oversized files across a project.",
     )
     project.add_argument("roots", nargs="+")
-    project.add_argument("--max-lines", type=int, default=500)
+    project.add_argument("--max-lines", type=int, default=900)
     project.add_argument("--headroom", type=int, help="Planning margin below --max-lines.")
     project.add_argument(
         "--profile",
@@ -224,9 +224,9 @@ def _add_katana_commands(
         description="Analyze fragmented Python modules and propose a budget-safe merge plan.",
     )
     small.add_argument("roots", nargs="+")
-    small.add_argument("--max-lines", type=int, default=500)
-    small.add_argument("--small-lines", type=int, default=150)
-    small.add_argument("--headroom", type=int, default=40)
+    small.add_argument("--max-lines", type=int, default=900)
+    small.add_argument("--small-lines", type=int, default=250)
+    small.add_argument("--headroom", type=int, default=100)
     small.add_argument("--exclude-dir", action="append", default=[])
     small.add_argument(
         "--write-plan",
