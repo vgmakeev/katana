@@ -1,19 +1,19 @@
 """Deterministic Python file consolidation (merge) executor with project-wide import rewriting.
 
 Preserves source bytes of top-level definitions, resolves intra-merge import ordering
-topologically, deduplicates `__future__` and external imports, merges `__all__`, rewrites
-external importers across `--root`, removes merged sources and empty subpackages, and supports
-sandboxed `--check` dry-runs without modifying disk state.
+topologically, deduplicates `__future__`, `if TYPE_CHECKING:` and external imports, merges
+`__all__`, rewrites external importers across `--root` (and optional `--rewrite-root`),
+removes merged sources and empty subpackages, detects runtime import cycles, and supports
+fast Python-only sandboxed `--check` dry-runs without modifying disk state.
 """
 
 from __future__ import annotations
 
-import ast
 import json
+import os
 import shutil
 import tempfile
-from collections import defaultdict
-from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -22,29 +22,14 @@ from .consolidate_models import (
     MERGE_PLAN_VERSION,
     MergeSpec,
     module_name_for_path,
-    resolve_import_module,
     rewrite_external_importers,
 )
+from .consolidate_render import _parse_module, _render_merged_module
 from .discovery import source_code_line_count
-from .imports import _format_from_import, _prune_unused_imports
 from .models import SourceSplitMove
-from .outline import _symbol_name
+from .python_graph import detect_runtime_import_cycles
 from .source_io import read_source_text
 from .toolchain import run_toolchain_after_split, skipped_toolchain_payload
-
-
-@dataclass(frozen=True)
-class _ParsedModule:
-    path: Path
-    module: str
-    tree: ast.Module
-    lines: list[str]
-    docstring: str | None
-    future_imports: tuple[str, ...]
-    imports: tuple[ast.Import | ast.ImportFrom, ...]
-    body_blocks: tuple[list[str], ...]
-    all_names: tuple[str, ...]
-    symbols: frozenset[str]
 
 
 def _ensure_within_root(path: Path, root: Path) -> Path:
@@ -94,229 +79,6 @@ def parse_merge_plan(
     return (MergeSpec(target=target_path, sources=source_paths, delete_sources=not keep_sources),)
 
 
-def _extract_all_names(node: ast.Assign) -> tuple[str, ...]:
-    if not isinstance(node.value, (ast.Tuple, ast.List)):
-        return ()
-    names: list[str] = []
-    for elt in node.value.elts:
-        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-            names.append(elt.value)
-    return tuple(names)
-
-
-def _is_all_assign(node: ast.stmt) -> bool:
-    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
-        return False
-    target = node.targets[0]
-    return isinstance(target, ast.Name) and target.id == "__all__"
-
-
-def _parse_module(path: Path, root: Path) -> _ParsedModule:
-    text = read_source_text(path)
-    try:
-        tree = ast.parse(text, filename=str(path))
-    except SyntaxError as error:
-        raise ValueError(f"{path} is not parseable ({error.msg} at line {error.lineno})") from error
-    lines = text.splitlines(keepends=True)
-    mod_name = module_name_for_path(path, root)
-
-    docstring: str | None = None
-    futures: list[str] = []
-    imports: list[ast.Import | ast.ImportFrom] = []
-    body_nodes: list[ast.stmt] = []
-    all_names: list[str] = []
-
-    for index, node in enumerate(tree.body):
-        if (
-            index == 0
-            and isinstance(node, ast.Expr)
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-            and node.end_lineno is not None
-        ):
-            docstring = "".join(lines[node.lineno - 1 : node.end_lineno])
-            continue
-        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
-            for alias in node.names:
-                futures.append(alias.name)
-            continue
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            imports.append(node)
-            continue
-        if _is_all_assign(node):
-            assert isinstance(node, ast.Assign)
-            all_names.extend(_extract_all_names(node))
-            continue
-        body_nodes.append(node)
-
-    blocks: list[list[str]] = []
-    for node in body_nodes:
-        start = node.lineno
-        if (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            and node.decorator_list
-        ):
-            start = min(d.lineno for d in node.decorator_list)
-        end = node.end_lineno or node.lineno
-        blocks.append(lines[start - 1 : end])
-
-    symbols = frozenset(
-        name
-        for node in body_nodes
-        if (name := _symbol_name(node)) is not None and name != "__all__"
-    )
-    return _ParsedModule(
-        path=path,
-        module=mod_name,
-        tree=tree,
-        lines=lines,
-        docstring=docstring,
-        future_imports=tuple(dict.fromkeys(futures)),
-        imports=tuple(imports),
-        body_blocks=tuple(blocks),
-        all_names=tuple(dict.fromkeys(all_names)),
-        symbols=symbols,
-    )
-
-
-def _toposort_modules(parsed: list[_ParsedModule]) -> list[_ParsedModule]:
-    by_mod = {m.module: m for m in parsed}
-    deps: dict[str, set[str]] = {m.module: set() for m in parsed}
-    for m in parsed:
-        for node in m.imports:
-            if isinstance(node, ast.ImportFrom):
-                resolved = resolve_import_module(node, m.path, m.module)
-                if resolved in by_mod and resolved != m.module:
-                    deps[m.module].add(resolved)
-                for alias in node.names:
-                    cand = f"{resolved}.{alias.name}" if resolved else alias.name
-                    if cand in by_mod and cand != m.module:
-                        deps[m.module].add(cand)
-            elif isinstance(node, ast.Import):
-                deps[m.module].update(
-                    a.name for a in node.names if a.name in by_mod and a.name != m.module
-                )
-
-    ordered: list[_ParsedModule] = []
-    visited: set[str] = set()
-
-    def visit(mod: str, stack: set[str]) -> None:
-        if mod in visited:
-            return
-        if mod in stack:
-            return
-        stack.add(mod)
-        for dep in sorted(deps[mod]):
-            visit(dep, stack)
-        stack.remove(mod)
-        visited.add(mod)
-        ordered.append(by_mod[mod])
-
-    for m in parsed:
-        visit(m.module, set())
-    return ordered
-
-
-def _render_merged_module(
-    spec: MergeSpec,
-    parsed: list[_ParsedModule],
-    root: Path,
-) -> str:
-    merged_modules = {m.module for m in parsed}
-    # Check top-level symbol collisions across merged files.
-    seen_symbols: dict[str, Path] = {}
-    for m in parsed:
-        for sym in sorted(m.symbols):
-            if sym in seen_symbols:
-                raise ValueError(
-                    f"Symbol collision for {sym!r} between {seen_symbols[sym]} and {m.path}"
-                )
-            seen_symbols[sym] = m.path
-
-    ordered = _toposort_modules(parsed)
-    target_mod = module_name_for_path(spec.target, root)
-    merged_modules.add(target_mod)
-
-    futures = tuple(dict.fromkeys(name for m in ordered for name in m.future_imports))
-    docstring = next((m.docstring for m in ordered if m.path == spec.target and m.docstring), None)
-    if docstring is None:
-        docstring = next((m.docstring for m in ordered if m.docstring), None)
-
-    import_bindings: dict[str, tuple[str, str]] = {}
-    plain_imports: list[str] = []
-    from_imports: dict[str, list[str]] = defaultdict(list)
-
-    for m in ordered:
-        for node in m.imports:
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name in merged_modules:
-                        continue
-                    bound = alias.asname or alias.name.split(".")[0]
-                    origin = (alias.name, "")
-                    if bound in import_bindings and import_bindings[bound] != origin:
-                        raise ValueError(
-                            f"Conflicting import binding {bound!r} while merging into {spec.target}"
-                        )
-                    if bound not in import_bindings:
-                        import_bindings[bound] = origin
-                        rendered = (
-                            f"import {alias.name}\n"
-                            if alias.asname is None
-                            else f"import {alias.name} as {alias.asname}\n"
-                        )
-                        plain_imports.append(rendered)
-            else:
-                resolved = resolve_import_module(node, m.path, m.module)
-                if resolved in merged_modules:
-                    continue
-                for alias in node.names:
-                    cand = f"{resolved}.{alias.name}" if resolved else alias.name
-                    if cand in merged_modules:
-                        continue
-                    bound = alias.asname or alias.name
-                    origin = (resolved, alias.name)
-                    if bound in import_bindings and import_bindings[bound] != origin:
-                        raise ValueError(
-                            f"Conflicting import binding {bound!r} while merging into {spec.target}"
-                        )
-                    if bound not in import_bindings:
-                        import_bindings[bound] = origin
-                        entry = (
-                            alias.name
-                            if alias.asname is None
-                            else f"{alias.name} as {alias.asname}"
-                        )
-                        from_imports[resolved].append(entry)
-
-    out: list[str] = []
-    if docstring:
-        out.append(docstring if docstring.endswith("\n") else docstring + "\n")
-        out.append("\n")
-    if futures:
-        out.append(f"from __future__ import {', '.join(futures)}\n\n")
-    out.extend(plain_imports)
-    for mod in sorted(from_imports):
-        out.append(_format_from_import(mod, from_imports[mod]))
-    if plain_imports or from_imports:
-        out.append("\n")
-
-    for m in ordered:
-        for block in m.body_blocks:
-            out.append("\n")
-            out.extend(block)
-            if out and not out[-1].endswith("\n"):
-                out[-1] = out[-1] + "\n"
-
-    merged_all = tuple(dict.fromkeys(name for m in ordered for name in m.all_names))
-    if merged_all:
-        rendered_all = ",\n".join(f'    "{name}"' for name in merged_all)
-        out.append(f"\n\n__all__ = (\n{rendered_all},\n)\n")
-
-    raw_text = "".join(out)
-    return _prune_unused_imports(raw_text, spec.target, keep_reexports=bool(merged_all))
-
-
 def _cleanup_empty_subpackages(deleted: list[Path], root: Path) -> list[Path]:
     removed_dirs: list[Path] = []
     candidate_dirs = sorted({p.parent for p in deleted}, key=lambda d: len(d.parts), reverse=True)
@@ -336,12 +98,31 @@ def _cleanup_empty_subpackages(deleted: list[Path], root: Path) -> list[Path]:
     return removed_dirs
 
 
+def _python_sandbox_ignore(excluded: frozenset[str]) -> Callable[[str, list[str]], list[str]]:
+    def _ignore(directory: str, names: list[str]) -> list[str]:
+        ignored: list[str] = []
+        for name in names:
+            if name in excluded or name.endswith(".egg-info"):
+                ignored.append(name)
+                continue
+            full = os.path.join(directory, name)
+            if os.path.islink(full):
+                ignored.append(name)
+                continue
+            if not os.path.isdir(full) and not name.endswith(".py"):
+                ignored.append(name)
+        return ignored
+
+    return _ignore
+
+
 def apply_file_merge(
     specs: tuple[MergeSpec, ...],
     *,
     root: Path,
     max_lines: int | None = None,
     lint_fix: bool = True,
+    extra_roots: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
     """Deterministically merge Python files and rewrite project-wide imports."""
     resolved_root = root.resolve()
@@ -384,7 +165,6 @@ def apply_file_merge(
     removed_dirs = _cleanup_empty_subpackages(deleted_sources, resolved_root)
     for d in removed_dirs:
         old_pkg = module_name_for_path(d / "__init__.py", resolved_root)
-        # Re-export subpackage alias points to the flattened module of the same name if present.
         if (d.parent / f"{d.name}.py").exists():
             old_to_new.setdefault(old_pkg, old_pkg)
 
@@ -392,7 +172,13 @@ def apply_file_merge(
         root=resolved_root,
         old_to_new=old_to_new,
         skip_paths=set(targets_written),
+        extra_roots=extra_roots,
     )
+    target_modules = {module_name_for_path(t, resolved_root) for t in targets_written}
+    cycles = detect_runtime_import_cycles(resolved_root, focus_modules=target_modules)
+    for cycle in cycles:
+        warnings.append("runtime import cycle involving merged target: " + " <-> ".join(cycle))
+
     touched = [*targets_written, *rewritten]
     if lint_fix and touched:
         lint_payload = run_toolchain_after_split(
@@ -406,6 +192,7 @@ def apply_file_merge(
         "merged": results,
         "rewritten_importers": [str(p) for p in rewritten],
         "removed_subpackages": [str(d) for d in removed_dirs],
+        "import_cycles": [list(c) for c in cycles],
         "warnings": warnings,
         "lint": lint_payload,
         "check": {"ok": True, "errors": []},
@@ -417,16 +204,23 @@ def check_file_merge(
     *,
     root: Path,
     max_lines: int | None = None,
+    extra_roots: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
-    """Dry-run a merge plan inside an isolated temporary copy of `root`."""
+    """Dry-run a merge plan inside an isolated Python-only temporary copy of `root`."""
     resolved_root = root.resolve()
+    ignore_fn = _python_sandbox_ignore(frozenset(DEFAULT_EXCLUDE_DIRS))
     with tempfile.TemporaryDirectory(prefix="katana-merge-check-") as tmp:
         sandbox = Path(tmp) / resolved_root.name
-        shutil.copytree(
-            resolved_root,
-            sandbox,
-            ignore=shutil.ignore_patterns(*DEFAULT_EXCLUDE_DIRS),
-        )
+        shutil.copytree(resolved_root, sandbox, ignore=ignore_fn)
+        sandbox_extras: list[tuple[Path, Path]] = []
+        for idx, extra in enumerate(extra_roots):
+            resolved_extra = extra.resolve()
+            if not resolved_extra.exists() or resolved_extra.is_relative_to(resolved_root):
+                continue
+            extra_dst = Path(tmp) / f"_extra_{idx}_{resolved_extra.name}"
+            shutil.copytree(resolved_extra, extra_dst, ignore=ignore_fn)
+            sandbox_extras.append((extra_dst, resolved_extra))
+
         sandbox_specs = tuple(
             MergeSpec(
                 target=sandbox / spec.target.resolve().relative_to(resolved_root),
@@ -439,7 +233,11 @@ def check_file_merge(
         )
         try:
             payload = apply_file_merge(
-                sandbox_specs, root=sandbox, max_lines=max_lines, lint_fix=False
+                sandbox_specs,
+                root=sandbox,
+                max_lines=max_lines,
+                lint_fix=False,
+                extra_roots=tuple(dst for dst, _src in sandbox_extras),
             )
         except ValueError as error:
             return {
@@ -448,8 +246,12 @@ def check_file_merge(
                 "root": str(resolved_root),
                 "check": {"ok": False, "errors": [str(error)]},
             }
-        # Remap sandbox paths back to real paths for clean machine-readable output.
-        encoded = json.dumps(payload).replace(str(sandbox.resolve()), str(resolved_root))
+        encoded = json.dumps(payload)
+        for prefix in (str(sandbox.resolve()), str(sandbox)):
+            encoded = encoded.replace(prefix, str(resolved_root))
+        for dst, src in sandbox_extras:
+            for prefix in (str(dst.resolve()), str(dst)):
+                encoded = encoded.replace(prefix, str(src))
         remapped: dict[str, Any] = json.loads(encoded)
         remapped["dry_run"] = True
         remapped["lint"] = skipped_toolchain_payload("skipped during --check dry-run")

@@ -17,6 +17,8 @@ _PYTHON_MOVABLE_KINDS = frozenset({"FunctionDef", "AsyncFunctionDef", "ClassDef"
 
 _PYTHON_STATE_KINDS = frozenset({"Assign", "AnnAssign"})
 
+_PYTHON_PINNED_DUNDERS = frozenset({"__getattr__", "__dir__"})
+
 
 def _build_python_split_plan(
     source: Path,
@@ -96,7 +98,7 @@ def _safe_python_moves(symbols: list[SourceSymbol]) -> set[str]:
     safe = {
         symbol.name
         for symbol in symbols
-        if symbol.kind in _PYTHON_MOVABLE_KINDS
+        if (symbol.kind in _PYTHON_MOVABLE_KINDS and symbol.name not in _PYTHON_PINNED_DUNDERS)
         or (symbol.kind in _PYTHON_STATE_KINDS and symbol.name.startswith("_"))
     }
     changed = True
@@ -299,13 +301,17 @@ def _python_pin_hints(symbols: list[SourceSymbol]) -> list[dict[str, Any]]:
     pool = {
         symbol.name
         for symbol in symbols
-        if symbol.kind in _PYTHON_MOVABLE_KINDS
+        if (symbol.kind in _PYTHON_MOVABLE_KINDS and symbol.name not in _PYTHON_PINNED_DUNDERS)
         or (symbol.kind in _PYTHON_STATE_KINDS and symbol.name.startswith("_"))
     }
     safe = _safe_python_moves(symbols)
     hints: dict[frozenset[str], dict[str, Any]] = {}
     for symbol in symbols:
-        if symbol.kind not in _PYTHON_MOVABLE_KINDS or symbol.name in safe:
+        if (
+            symbol.kind not in _PYTHON_MOVABLE_KINDS
+            or symbol.name in safe
+            or symbol.name in _PYTHON_PINNED_DUNDERS
+        ):
             continue
         blockers: set[str] = set()
         seen: set[str] = set()

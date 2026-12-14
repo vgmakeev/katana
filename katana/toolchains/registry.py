@@ -50,7 +50,7 @@ def _ensure_loaded() -> None:
     global _BUILTINS_LOADED, _ENTRY_POINTS_LOADED
     if not _BUILTINS_LOADED:
         from .dart import DartFmtAdapter
-        from .python import MypyAdapter, RuffAdapter
+        from .python import MypyAdapter, RuffAdapter, TyAdapter
         from .rust import CargoCheckAdapter, CargoFmtAdapter
         from .typescript import EslintAdapter, PrettierAdapter, TscAdapter
 
@@ -62,6 +62,7 @@ def _ensure_loaded() -> None:
             EslintAdapter(),
             TscAdapter(),
             MypyAdapter(),
+            TyAdapter(),
             CargoCheckAdapter(),
         ):
             register_toolchain_adapter(cast(ToolchainAdapter, adapter))

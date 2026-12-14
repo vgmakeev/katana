@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
+from typing import Literal
 
 from katana.toolchains.base import Diagnostic, SkippedTool, ToolchainContext
 from katana.toolchains.support import (
@@ -15,6 +17,8 @@ from katana.toolchains.support import (
     run,
     tool_command,
 )
+
+_TY_CONCISE_RE = re.compile(r"^(.+?):(\d+):(\d+):\s+(error|warning)\[([^\]]+)\]\s+(.*)$")
 
 
 class RuffAdapter:
@@ -101,8 +105,59 @@ class MypyAdapter:
         return diagnostics_from_process(self.id, completed)
 
 
-def python_toolchain_adapters() -> tuple[RuffAdapter | MypyAdapter, ...]:
-    return RuffAdapter(), MypyAdapter()
+class TyAdapter:
+    id = "ty"
+    kind = "checker"
+    extensions = (".py",)
+    default_enabled = False
+
+    def __init__(self) -> None:
+        self._command: list[str] | None = None
+        self._cwd: Path | None = None
+
+    def detect(self, context: ToolchainContext) -> SkippedTool | None:
+        self._cwd = context.repo_root
+        self._command = tool_command(context, "ty")
+        return None if self._command else missing_binary(self.id, context)
+
+    def fix(self, files: list[Path]) -> list[Diagnostic]:
+        return []
+
+    def check(self, files: list[Path]) -> list[Diagnostic]:
+        if not files or self._command is None:
+            return []
+        completed = run(
+            [*self._command, "check", "--output-format", "concise", *file_args(files)],
+            cwd=self._cwd,
+        )
+        diagnostics: list[Diagnostic] = []
+        for line in (completed.stdout or "").splitlines():
+            match = _TY_CONCISE_RE.match(line.strip())
+            if not match:
+                continue
+            path_str, row, col, raw_severity, code, message = match.groups()
+            severity: Literal["error", "warning"] = (
+                "warning" if raw_severity == "warning" else "error"
+            )
+            diagnostics.append(
+                Diagnostic(
+                    source=self.id,
+                    severity=severity,
+                    file=path_str,
+                    line=int(row),
+                    column=int(col),
+                    code=code,
+                    message=message,
+                    fixable=False,
+                )
+            )
+        if diagnostics:
+            return diagnostics
+        return diagnostics_from_process(self.id, completed)
 
 
-__all__ = ("MypyAdapter", "RuffAdapter", "python_toolchain_adapters")
+def python_toolchain_adapters() -> tuple[RuffAdapter | MypyAdapter | TyAdapter, ...]:
+    return RuffAdapter(), MypyAdapter(), TyAdapter()
+
+
+__all__ = ("MypyAdapter", "RuffAdapter", "TyAdapter", "python_toolchain_adapters")

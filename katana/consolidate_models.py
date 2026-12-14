@@ -8,20 +8,18 @@ from pathlib import Path
 from typing import Any
 
 from .imports import _format_from_import
+from .python_graph import (
+    DEFAULT_EXCLUDE_DIRS,
+    attach_noqa_suffix,
+    extract_noqa_suffix,
+    iter_python_files,
+    module_name_for_path,
+    resolve_import_module,
+)
 from .source_io import read_source_text
 
 MERGE_PLAN_VERSION = 1
 KATANA_MERGE_PLAN_SUFFIX = ".katana-merge.json"
-DEFAULT_EXCLUDE_DIRS: tuple[str, ...] = (
-    ".git",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "node_modules",
-    "dist",
-    "build",
-    "reference",
-)
 
 
 @dataclass(frozen=True)
@@ -126,94 +124,93 @@ def merge_plan_json_schema() -> dict[str, Any]:
     }
 
 
-def module_name_for_path(path: Path, root: Path) -> str:
-    """Compute dotted module name relative to the outermost package root."""
-    rel = path.resolve().relative_to(root.resolve())
-    parts = list(rel.with_suffix("").parts)
-    if parts and parts[-1] == "__init__":
-        parts = parts[:-1]
-    return ".".join(parts)
-
-
-def resolve_import_module(node: ast.ImportFrom, path: Path, module_name: str) -> str:
-    """Resolve a relative or absolute `ast.ImportFrom` target to a dotted module name."""
-    base = node.module or ""
-    if not node.level:
-        return base
-    pkg = module_name.split(".")
-    if path.name != "__init__.py" and pkg:
-        pkg = pkg[:-1]
-    up = node.level - 1
-    prefix = pkg[: len(pkg) - up] if up < len(pkg) else []
-    return ".".join([*prefix, *([base] if base else [])])
-
-
 def rewrite_external_importers(
     *,
     root: Path,
     old_to_new: dict[str, str],
     skip_paths: set[Path],
     exclude_dirs: tuple[str, ...] = DEFAULT_EXCLUDE_DIRS,
+    extra_roots: tuple[Path, ...] = (),
 ) -> tuple[list[Path], list[str]]:
-    """Rewrite `from old_mod import ...` statements across the project root."""
+    """Rewrite `from old_mod import ...` statements across `root` and `extra_roots`."""
     rewritten: list[Path] = []
     warnings: list[str] = []
-    excluded = set(exclude_dirs)
+    visited: set[Path] = set()
+    scan_roots = (root.resolve(), *(r.resolve() for r in extra_roots))
 
-    for path in sorted(root.rglob("*.py")):
-        resolved = path.resolve()
-        if resolved in skip_paths or any(part in excluded for part in path.parts):
+    for scan_root in scan_roots:
+        if not scan_root.exists():
             continue
-        try:
-            text = read_source_text(resolved)
-            tree = ast.parse(text, filename=str(resolved))
-        except UnicodeDecodeError, SyntaxError:
-            continue
-        file_mod = module_name_for_path(resolved, root)
-        lines = text.splitlines(keepends=True)
-        replacements: dict[int, tuple[int, list[str]]] = {}
-
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.end_lineno is not None:
-                resolved_mod = resolve_import_module(node, resolved, file_mod)
-                if resolved_mod in old_to_new:
-                    new_mod = old_to_new[resolved_mod]
-                    indent = lines[node.lineno - 1][
-                        : len(lines[node.lineno - 1]) - len(lines[node.lineno - 1].lstrip())
-                    ]
-                    names = [
-                        a.name if a.asname is None else f"{a.name} as {a.asname}"
-                        for a in node.names
-                    ]
-                    rendered = _format_from_import(new_mod, names)
-                    indented = [f"{indent}{ln}" for ln in rendered.splitlines(keepends=True)]
-                    replacements[node.lineno - 1] = (node.end_lineno, indented)
-                else:
-                    for alias in node.names:
-                        cand = f"{resolved_mod}.{alias.name}" if resolved_mod else alias.name
-                        if cand in old_to_new:
-                            warnings.append(
-                                f"{resolved}:{node.lineno}: module import '{cand}' -> '{old_to_new[cand]}' requires manual review"
-                            )
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name in old_to_new:
-                        warnings.append(
-                            f"{resolved}:{node.lineno}: bare 'import {alias.name}' -> '{old_to_new[alias.name]}' requires manual review"
-                        )
-
-        if not replacements:
-            continue
-        out_lines: list[str] = []
-        idx = 0
-        while idx < len(lines):
-            if idx in replacements:
-                end, new_lines = replacements[idx]
-                out_lines.extend(new_lines)
-                idx = end
+        for path in iter_python_files(scan_root, exclude_dirs):
+            resolved = path.resolve()
+            if resolved in skip_paths or resolved in visited:
                 continue
-            out_lines.append(lines[idx])
-            idx += 1
-        resolved.write_text("".join(out_lines), encoding="utf-8")
-        rewritten.append(resolved)
+            visited.add(resolved)
+            try:
+                text = read_source_text(resolved)
+                tree = ast.parse(text, filename=str(resolved))
+            except UnicodeDecodeError, SyntaxError:
+                continue
+            file_mod = module_name_for_path(resolved, scan_root)
+            lines = text.splitlines(keepends=True)
+            replacements: dict[int, tuple[int, list[str]]] = {}
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.end_lineno is not None:
+                    resolved_mod = resolve_import_module(node, resolved, file_mod)
+                    if resolved_mod in old_to_new:
+                        new_mod = old_to_new[resolved_mod]
+                        indent = lines[node.lineno - 1][
+                            : len(lines[node.lineno - 1]) - len(lines[node.lineno - 1].lstrip())
+                        ]
+                        names = [
+                            a.name if a.asname is None else f"{a.name} as {a.asname}"
+                            for a in node.names
+                        ]
+                        noqa = extract_noqa_suffix(lines, node.lineno, node.end_lineno)
+                        rendered = attach_noqa_suffix(_format_from_import(new_mod, names), noqa)
+                        indented = [f"{indent}{ln}" for ln in rendered.splitlines(keepends=True)]
+                        replacements[node.lineno - 1] = (node.end_lineno, indented)
+                    else:
+                        for alias in node.names:
+                            cand = f"{resolved_mod}.{alias.name}" if resolved_mod else alias.name
+                            if cand in old_to_new:
+                                warnings.append(
+                                    f"{resolved}:{node.lineno}: module import '{cand}' -> '{old_to_new[cand]}' requires manual review"
+                                )
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name in old_to_new:
+                            warnings.append(
+                                f"{resolved}:{node.lineno}: bare 'import {alias.name}' -> '{old_to_new[alias.name]}' requires manual review"
+                            )
+
+            if not replacements:
+                continue
+            out_lines: list[str] = []
+            idx = 0
+            while idx < len(lines):
+                if idx in replacements:
+                    end, new_lines = replacements[idx]
+                    out_lines.extend(new_lines)
+                    idx = end
+                    continue
+                out_lines.append(lines[idx])
+                idx += 1
+            resolved.write_text("".join(out_lines), encoding="utf-8")
+            rewritten.append(resolved)
     return rewritten, warnings
+
+
+__all__ = (
+    "DEFAULT_EXCLUDE_DIRS",
+    "KATANA_MERGE_PLAN_SUFFIX",
+    "MERGE_PLAN_VERSION",
+    "ConsolidateGroup",
+    "ConsolidatePlan",
+    "MergeSpec",
+    "merge_plan_json_schema",
+    "module_name_for_path",
+    "resolve_import_module",
+    "rewrite_external_importers",
+)

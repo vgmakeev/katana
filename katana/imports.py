@@ -6,6 +6,11 @@ from pathlib import Path
 
 from .models import SourceSymbol
 from .outline import _symbol_name
+from .python_graph import (
+    attach_noqa_suffix,
+    extract_noqa_suffix,
+    is_type_checking_if,
+)
 
 
 def _format_from_import(module: str, names: list[str]) -> str:
@@ -41,7 +46,7 @@ def _module_import_block(lines: list[str], tree: ast.Module) -> list[str]:
         ):
             end_line = node.end_lineno or node.lineno
             continue
-        if isinstance(node, ast.Import | ast.ImportFrom):
+        if isinstance(node, ast.Import | ast.ImportFrom) or is_type_checking_if(node):
             end_line = node.end_lineno or node.lineno
             continue
         if not isinstance(node, ast.Expr):
@@ -84,6 +89,88 @@ def _module_name_between(
     return f".{module}" if package_relative else module
 
 
+def _split_dependency_import_lines(
+    source: Path,
+    target: Path,
+    moved_symbols: tuple[str, ...],
+    symbols: dict[str, SourceSymbol],
+    moved_to: dict[str, Path],
+    *,
+    runtime_refs: dict[str, tuple[str, ...]] | None = None,
+    type_only_refs: dict[str, tuple[str, ...]] | None = None,
+    package_relative: bool = True,
+) -> tuple[list[str], list[str]]:
+    runtime_by_module: dict[str, list[str]] = {}
+    type_by_module: dict[str, list[str]] = {}
+    same_target = set(moved_symbols)
+    for symbol_name in moved_symbols:
+        symbol = symbols[symbol_name]
+        rt = runtime_refs.get(symbol_name, symbol.references) if runtime_refs else symbol.references
+        to = type_only_refs.get(symbol_name, ()) if type_only_refs else ()
+        for reference in rt:
+            if reference in same_target:
+                continue
+            module = _module_name_between(
+                target,
+                moved_to.get(reference, source),
+                package_relative=package_relative,
+            )
+            bucket = runtime_by_module.setdefault(module, [])
+            if reference not in bucket:
+                bucket.append(reference)
+        for reference in to:
+            if reference in same_target:
+                continue
+            module = _module_name_between(
+                target,
+                moved_to.get(reference, source),
+                package_relative=package_relative,
+            )
+            if reference in runtime_by_module.get(module, ()):
+                continue
+            bucket = type_by_module.setdefault(module, [])
+            if reference not in bucket:
+                bucket.append(reference)
+    runtime_lines = [
+        _format_from_import(module, sorted(names, key=_isort_name_key))
+        for module, names in sorted(runtime_by_module.items())
+    ]
+    type_lines = [
+        _format_from_import(module, sorted(names, key=_isort_name_key))
+        for module, names in sorted(type_by_module.items())
+    ]
+    return runtime_lines, type_lines
+
+
+def _append_type_checking_imports(content: list[str], type_lines: list[str]) -> list[str]:
+    if not type_lines:
+        return content
+    joined = "".join(content)
+    has_tc_import = False
+    try:
+        parsed = ast.parse(joined)
+        for node in parsed.body:
+            if isinstance(node, ast.ImportFrom) and any(
+                (a.asname or a.name) == "TYPE_CHECKING" for a in node.names
+            ):
+                has_tc_import = True
+                break
+    except SyntaxError:
+        has_tc_import = "TYPE_CHECKING" in joined
+    out = list(content)
+    if not has_tc_import:
+        if out and out[-1].strip():
+            out.append("\n")
+        out.append("from typing import TYPE_CHECKING\n")
+    if out and out[-1].strip():
+        out.append("\n")
+    out.append("if TYPE_CHECKING:\n")
+    for stmt in type_lines:
+        for line in stmt.splitlines(keepends=True):
+            out.append(f"    {line}")
+    return out
+
+
 def _dependency_import_lines(
     source: Path,
     target: Path,
@@ -93,26 +180,15 @@ def _dependency_import_lines(
     *,
     package_relative: bool = True,
 ) -> list[str]:
-    imports_by_module: dict[str, list[str]] = {}
-    same_target = set(moved_symbols)
-    for symbol_name in moved_symbols:
-        symbol = symbols[symbol_name]
-        for reference in symbol.references:
-            if reference in same_target:
-                continue
-            reference_file = moved_to.get(reference, source)
-            module = _module_name_between(
-                target,
-                reference_file,
-                package_relative=package_relative,
-            )
-            imports_by_module.setdefault(module, [])
-            if reference not in imports_by_module[module]:
-                imports_by_module[module].append(reference)
-    return [
-        _format_from_import(module, sorted(names, key=_isort_name_key))
-        for module, names in sorted(imports_by_module.items())
-    ]
+    runtime_lines, _ = _split_dependency_import_lines(
+        source,
+        target,
+        moved_symbols,
+        symbols,
+        moved_to,
+        package_relative=package_relative,
+    )
+    return runtime_lines
 
 
 def _source_dependency_import_lines(
@@ -124,6 +200,7 @@ def _source_dependency_import_lines(
     *,
     include_compat: bool = True,
     package_relative: bool = True,
+    external_private_refs: set[str] | frozenset[str] = frozenset(),
 ) -> list[str]:
     remaining_names = [
         name
@@ -147,7 +224,7 @@ def _source_dependency_import_lines(
         module = _relative_module_name(source, target, package_relative=package_relative)
         if name in referenced.get(module, set()):
             plain_by_module.setdefault(module, []).append(name)
-        elif include_compat and not name.startswith("_"):
+        elif include_compat and (not name.startswith("_") or name in external_private_refs):
             # Redundant aliases mark intentional re-exports for external
             # consumers of the source module. isort keeps every aliased
             # import in its own statement (combine-as-imports default).
@@ -192,6 +269,43 @@ def _insert_after_import_block(lines: list[str], insert: list[str]) -> list[str]
     return [*lines[:end_line], *prefix, *insert, *suffix, *lines[end_line:]]
 
 
+def _prune_import_stmt(
+    node: ast.Import | ast.ImportFrom,
+    lines: list[str],
+    used: set[str],
+    *,
+    keep_reexports: bool,
+    indent: str = "",
+) -> list[str] | None:
+    if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+        return None
+    kept = [
+        alias
+        for alias in node.names
+        if alias.name == "*"
+        or (keep_reexports and alias.asname == alias.name)
+        or (
+            alias.asname
+            or (alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name)
+        )
+        in used
+    ]
+    if len(kept) == len(node.names):
+        return None
+    if not kept:
+        return []
+    rendered = [
+        alias.name if alias.asname is None else f"{alias.name} as {alias.asname}" for alias in kept
+    ]
+    noqa = extract_noqa_suffix(lines, node.lineno, node.end_lineno or node.lineno)
+    if isinstance(node, ast.ImportFrom):
+        module = "." * node.level + (node.module or "")
+        stmt = attach_noqa_suffix(_format_from_import(module, rendered), noqa)
+    else:
+        stmt = attach_noqa_suffix(f"import {', '.join(rendered)}\n", noqa)
+    return [f"{indent}{ln}" for ln in stmt.splitlines(keepends=True)]
+
+
 def _prune_unused_imports(text: str, path: Path, *, keep_reexports: bool = True) -> str:
     """Drop import aliases in the leading import block that the module no
     longer uses.
@@ -208,37 +322,45 @@ def _prune_unused_imports(text: str, path: Path, *, keep_reexports: bool = True)
 
     replacements: dict[int, tuple[int, list[str]]] = {}
     for node in tree.body:
+        if node.end_lineno is None or node.end_lineno > block_length:
+            continue
+        if is_type_checking_if(node):
+            assert isinstance(node, ast.If)
+            kept_body: list[str] = []
+            changed = False
+            for sub in node.body:
+                sub_end = sub.end_lineno or sub.lineno
+                if isinstance(sub, ast.Import | ast.ImportFrom):
+                    raw_line = lines[sub.lineno - 1]
+                    indent = raw_line[: len(raw_line) - len(raw_line.lstrip())]
+                    pruned_sub = _prune_import_stmt(
+                        sub, lines, used, keep_reexports=keep_reexports, indent=indent
+                    )
+                    if pruned_sub is None:
+                        kept_body.extend(lines[sub.lineno - 1 : sub_end])
+                    else:
+                        changed = True
+                        kept_body.extend(pruned_sub)
+                else:
+                    kept_body.extend(lines[sub.lineno - 1 : sub_end])
+            if kept_body:
+                used.update(n.id for n in ast.walk(node.test) if isinstance(n, ast.Name))
+                if changed:
+                    replacements[node.lineno - 1] = (
+                        node.end_lineno,
+                        [lines[node.lineno - 1], *kept_body],
+                    )
+            else:
+                replacements[node.lineno - 1] = (node.end_lineno, [])
+
+    for node in tree.body:
         if not isinstance(node, ast.Import | ast.ImportFrom):
             continue
         if node.end_lineno is None or node.end_lineno > block_length:
             continue
-        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
-            continue
-        kept = [
-            alias
-            for alias in node.names
-            if alias.name == "*"
-            or (keep_reexports and alias.asname == alias.name)
-            or (
-                alias.asname
-                or (alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name)
-            )
-            in used
-        ]
-        if len(kept) == len(node.names):
-            continue
-        rendered = [
-            alias.name if alias.asname is None else f"{alias.name} as {alias.asname}"
-            for alias in kept
-        ]
-        if not rendered:
-            new_lines: list[str] = []
-        elif isinstance(node, ast.ImportFrom):
-            module = "." * node.level + (node.module or "")
-            new_lines = [_format_from_import(module, rendered)]
-        else:
-            new_lines = [f"import {', '.join(rendered)}\n"]
-        replacements[node.lineno - 1] = (node.end_lineno, new_lines)
+        pruned_stmt = _prune_import_stmt(node, lines, used, keep_reexports=keep_reexports)
+        if pruned_stmt is not None:
+            replacements[node.lineno - 1] = (node.end_lineno, pruned_stmt)
 
     if not replacements:
         return text
@@ -268,7 +390,7 @@ def _module_used_names(text: str, path: Path, tree: ast.Module) -> set[str]:
     used: set[str] = set()
     scope_names: set[str] = set()
     for statement in tree.body:
-        if isinstance(statement, ast.Import | ast.ImportFrom):
+        if isinstance(statement, ast.Import | ast.ImportFrom) or is_type_checking_if(statement):
             continue
         if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             scope_names.add(statement.name)
@@ -320,7 +442,15 @@ def _annotation_names(statement: ast.stmt) -> set[str]:
             annotation = node.returns
         if annotation is None:
             continue
-        names.update(sub.id for sub in ast.walk(annotation) if isinstance(sub, ast.Name))
+        for sub in ast.walk(annotation):
+            if isinstance(sub, ast.Name):
+                names.add(sub.id)
+            elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                try:
+                    expr = ast.parse(sub.value, mode="eval")
+                except SyntaxError:
+                    continue
+                names.update(n.id for n in ast.walk(expr) if isinstance(n, ast.Name))
     return names
 
 

@@ -214,7 +214,7 @@ def _add_katana_commands(
         ),
     )
     apply.add_argument(
-        "--typecheck", action="store_true", help="Run optional check-only tsc/mypy after apply."
+        "--typecheck", action="store_true", help="Run optional check-only tsc/mypy/ty after apply."
     )
     apply.add_argument("--json", action="store_true")
 
@@ -247,6 +247,12 @@ def _add_katana_commands(
     )
     merge.add_argument(
         "--root", default=".", help="Project root for import resolution & rewriting."
+    )
+    merge.add_argument(
+        "--rewrite-root",
+        action="append",
+        default=[],
+        help="Additional root directory to scan when rewriting external imports. May be repeated.",
     )
     merge.add_argument("--max-lines", type=int, default=None)
     merge.add_argument("--check", action="store_true", help="Dry-run in sandbox without writing.")

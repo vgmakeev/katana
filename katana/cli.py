@@ -54,6 +54,7 @@ from .cli_output import (
     _review_command,
 )
 from .cli_parser import _add_katana_commands
+from .consolidate_models import DEFAULT_EXCLUDE_DIRS
 
 _FLOW_EPILOG = """canonical flow:
 large -> find oversized files by language-aware LOC
@@ -128,6 +129,7 @@ def handle_katana_command(
         payload = assess_consolidation([Path(r) for r in args.roots], **kwargs)  # type: ignore[arg-type]
     elif command == "merge":
         root = Path(args.root)
+        extra_roots = tuple(Path(r) for r in getattr(args, "rewrite_root", ()))
         specs = parse_merge_plan(
             sources=list(args.sources),
             into=args.into,
@@ -136,13 +138,19 @@ def handle_katana_command(
             keep_sources=args.keep_sources,
         )
         if args.check:
-            payload = check_file_merge(specs, root=root, max_lines=args.max_lines)
+            payload = check_file_merge(
+                specs, root=root, max_lines=args.max_lines, extra_roots=extra_roots
+            )
             if not isinstance(payload.get("check"), dict) or not payload["check"].get("ok"):
                 print(json.dumps(payload, indent=2, sort_keys=True) if args.json else "")
                 raise SystemExit(1)
         else:
             payload = apply_file_merge(
-                specs, root=root, max_lines=args.max_lines, lint_fix=not args.no_lint_fix
+                specs,
+                root=root,
+                max_lines=args.max_lines,
+                lint_fix=not args.no_lint_fix,
+                extra_roots=extra_roots,
             )
     elif command == "adapters":
         source = Path(args.source) if args.source else None
@@ -195,17 +203,7 @@ def handle_katana_command(
             roots,
             max_lines=args.max_lines,
             extensions=extensions,
-            exclude_dirs=exclude_dirs
-            or (
-                ".git",
-                ".venv",
-                "venv",
-                "__pycache__",
-                "node_modules",
-                "dist",
-                "build",
-                "reference",
-            ),
+            exclude_dirs=exclude_dirs or DEFAULT_EXCLUDE_DIRS,
         )
         if args.assess:
             for item in files:
@@ -232,20 +230,7 @@ def handle_katana_command(
             "files": files,
         }
     elif command == "project":
-        exclude_dirs = (
-            tuple(args.exclude_dir)
-            if args.exclude_dir
-            else (
-                ".git",
-                ".venv",
-                "venv",
-                "__pycache__",
-                "node_modules",
-                "dist",
-                "build",
-                "reference",
-            )
-        )
+        exclude_dirs = tuple(args.exclude_dir) if args.exclude_dir else DEFAULT_EXCLUDE_DIRS
         payload = project_source_split_plan(
             [Path(root) for root in args.roots],
             max_lines=args.max_lines,

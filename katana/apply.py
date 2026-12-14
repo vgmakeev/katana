@@ -22,12 +22,13 @@ from .apply_io import _load_split_plan_payload, _write_split_outputs
 from .apply_validation import _check_code_line_count, _plan_cycle_warnings
 from .impact import dynamic_reference_warnings
 from .imports import (
-    _dependency_import_lines,
+    _append_type_checking_imports,
     _insert_after_import_block,
     _module_import_block,
     _prune_unused_imports,
     _relative_module_name,
     _source_dependency_import_lines,
+    _split_dependency_import_lines,
 )
 from .merge import (
     _text_dependency_imports,
@@ -42,6 +43,11 @@ from .models import (
     SourceSplitPlan,
 )
 from .outline import outline_python_module, outline_source_file
+from .python_graph import (
+    annotations_are_deferred,
+    external_private_importers,
+    split_symbol_references,
+)
 from .source_io import read_source_text
 from .text_cleanup import _prune_text_imports
 from .toolchain import run_toolchain_after_split
@@ -214,8 +220,18 @@ def apply_python_split(
     symbols = {symbol.name: symbol for symbol in outline_python_module(source)}
     moved_to = {symbol: move.target for move in moves for symbol in move.symbols}
     import_block = _module_import_block(lines, tree)
+    runtime_refs, type_only_refs = split_symbol_references(
+        tree,
+        set(symbols),
+        deferred_annotations=annotations_are_deferred(tree, source),
+    )
 
     moved_all = set(moved_to)
+    external_private = (
+        external_private_importers(source, {name for name in moved_all if name.startswith("_")})
+        if keep_compat_imports
+        else set()
+    )
     staying_refs = {
         reference
         for symbol in symbols.values()
@@ -241,12 +257,14 @@ def apply_python_split(
                 package_relative=package_relative,
             )
             continue
-        dependency_imports = _dependency_import_lines(
+        dependency_imports, tc_dependency_imports = _split_dependency_import_lines(
             source,
             move.target,
             move.symbols,
             symbols,
             moved_to,
+            runtime_refs=runtime_refs,
+            type_only_refs=type_only_refs,
             package_relative=package_relative,
         )
         content = [*import_block]
@@ -254,6 +272,7 @@ def apply_python_split(
             if content and content[-1].strip():
                 content.append("\n")
             content.extend(dependency_imports)
+        content = _append_type_checking_imports(content, tc_dependency_imports)
         while content and not content[-1].strip():
             content.pop()
         if content:
@@ -282,6 +301,7 @@ def apply_python_split(
         moved_set,
         include_compat=keep_compat_imports,
         package_relative=package_relative,
+        external_private_refs=external_private,
     )
     kept_lines = _insert_after_import_block(kept_lines, source_dependency_imports)
     kept_text = _prune_unused_imports(_collapse_blank_lines("".join(kept_lines)), source)

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 from .models import SourceSplitMove
 from .outline import outline_python_module
+from .python_graph import annotations_are_deferred, split_symbol_references
+from .source_io import read_source_text
 
 
 def _check_code_line_count(path: Path, text: str) -> int:
@@ -35,10 +38,18 @@ def _plan_cycle_warnings(source: Path, moves: tuple[SourceSplitMove, ...]) -> li
         for moved_symbol in move.symbols:
             symbol_file[moved_symbol] = move.target
 
+    text = read_source_text(source)
+    tree = ast.parse(text, filename=str(source))
+    runtime_refs, _ = split_symbol_references(
+        tree,
+        set(symbols),
+        deferred_annotations=annotations_are_deferred(tree, source),
+    )
+
     edges: set[tuple[Path, Path]] = set()
     for symbol in symbols.values():
         from_file = symbol_file[symbol.name]
-        for reference in symbol.references:
+        for reference in runtime_refs.get(symbol.name, symbol.references):
             to_file = symbol_file.get(reference)
             if to_file is not None and to_file != from_file:
                 edges.add((from_file, to_file))
